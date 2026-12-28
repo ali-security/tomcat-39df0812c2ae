@@ -21,7 +21,10 @@ import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.StringReader;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -1017,6 +1020,65 @@ public class TestWebdavServlet extends TomcatBaseTest {
         client.processRequest(true);
         Assert.assertEquals(HttpServletResponse.SC_FORBIDDEN, client.getStatusCode());
 }
+
+
+    /*
+     * COPY / MOVE must not copy WEB-INF / META-INF to a location where they are externally accessible.
+     */
+    @Test
+    public void testCopySkipsSpecialPaths() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File(getTemporaryDirectory(), "webdav-copy-special" + UUID.randomUUID());
+        addDeleteOnTearDown(appDir);
+        File webInf = new File(appDir, "WEB-INF");
+        Assert.assertTrue(webInf.mkdirs());
+        try (FileOutputStream fos = new FileOutputStream(new File(webInf, "secret.txt"))) {
+            fos.write("secret".getBytes(StandardCharsets.ISO_8859_1));
+        }
+        File metaInf = new File(appDir, "META-INF");
+        Assert.assertTrue(metaInf.mkdirs());
+        try (FileOutputStream fos = new FileOutputStream(new File(metaInf, "secret.txt"))) {
+            fos.write("secret".getBytes(StandardCharsets.ISO_8859_1));
+        }
+        try (FileOutputStream fos = new FileOutputStream(new File(appDir, "public.txt"))) {
+            fos.write("public".getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+        WebdavServlet servlet = new WebdavServlet();
+        Wrapper webdavServlet = Tomcat.addServlet(ctxt, "webdav", servlet);
+        webdavServlet.addInitParameter("readonly", "false");
+        webdavServlet.setLoadOnStartup(1);
+        ctxt.addServletMapping("/*", "webdav");
+        tomcat.start();
+
+        Method copy = WebdavServlet.class.getDeclaredMethod("copyResource", Map.class, String.class, String.class,
+                boolean.class);
+        copy.setAccessible(true);
+
+        Map<String,Integer> errorList = new HashMap<>();
+        Object result = copy.invoke(servlet, errorList, "/WEB-INF", "/leaked-web-inf", Boolean.TRUE);
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertFalse(new File(appDir, "leaked-web-inf").exists());
+
+        result = copy.invoke(servlet, errorList, "/WEB-INF/secret.txt", "/leaked-secret.txt", Boolean.TRUE);
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertFalse(new File(appDir, "leaked-secret.txt").exists());
+
+        result = copy.invoke(servlet, errorList, "/META-INF", "/leaked-meta-inf", Boolean.TRUE);
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertFalse(new File(appDir, "leaked-meta-inf").exists());
+
+        // Non-special paths are still copied
+        result = copy.invoke(servlet, errorList, "/public.txt", "/public-copy.txt", Boolean.TRUE);
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertTrue(new File(appDir, "public-copy.txt").isFile());
+    }
 
 
     @Test
